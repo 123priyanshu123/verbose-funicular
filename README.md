@@ -67,9 +67,9 @@ The application is structured into four core layers:
 
 ---
 
-## 🎛️ Dual Modes: Transcriber vs. AI Interview Helper
+## 🎛️ Tri-Mode Workspace: Transcriber, AI Interview Helper & AI Humanizer
 
-The application features a top-level mode selector enabling you to switch instantly between two core modes:
+The application features a top-level mode selector enabling you to switch instantly between three integrated modes:
 
 ### 1. 🎙️ Audio Transcriber Mode
 - **Purpose**: Real-time internal audio transcription and multi-speaker diarization for meetings, video calls, podcasts, and recordings.
@@ -100,6 +100,32 @@ The application features a top-level mode selector enabling you to switch instan
     - Save your Target Role (e.g. *Senior Backend Engineer*) and Resume Highlights so generated answers seamlessly reflect your experience and tech stack.
   - **⚡ Auto-Answer & Instant Injection**:
     - Generates responses automatically as the interviewer finishes speaking, with hands-free auto-fill if enabled.
+
+### 3. ✨ AI Humanizer & Detector Mode (with PDF Export)
+- **Purpose**: Detect synthetic AI generation in uploaded documents or raw text, and rewrite it into authentic, humanized prose that easily bypasses detection systems (Turnitin, GPTZero, Copyleaks), with instant PDF export.
+- **Core Options**:
+  - **Option 1: 🔍 Detect AI**:
+    - Calculates an overall **AI Probability Score** (0% - 100%) and Human Likelihood.
+    - Evaluates **Burstiness** (sentence length variance), **Lexical Diversity** (Type-Token Ratio), and Average Sentence Length.
+    - Scans for prominent **AI Clichés and Markers** (*delve into*, *rich tapestry*, *moreover*, *testament to*, *pivotal role*, *realm of*, *game-changer*).
+    - Categorizes risk level (**HIGH**, **MODERATE**, **LOW**) with sentence-by-sentence classifications.
+  - **Option 2: ✨ Humanize Text**:
+    - Streams rewritten text live token-by-token into the editor.
+    - Shuts down monotonous sentence structures by injecting high burstiness (alternating short, punchy statements with complex thoughts).
+    - Eliminates robotic transition formulas while strictly preserving facts, figures, and technical accuracy.
+    - Computes post-humanization AI scores showing dramatic reduction (e.g. 99% ➔ 15%).
+- **Document Support**:
+  - Direct import for **`.pdf`**, **`.docx`** (Word documents), **`.txt`**, and **`.md`** (Markdown).
+- **Tone & Style Controls**:
+  - *Standard / Natural* (Balanced human flow)
+  - *Academic / Scholarly* (Formal rigor without artificial academic fluff)
+  - *Professional / Executive* (Decisive, results-oriented, fluff-free)
+  - *Conversational / Casual* (Engaging, warm, personal voice)
+  - *Creative / Narrative* (Evocative rhythm and textured imagery)
+- **📄 Export to PDF**:
+  - Exports humanized documents into publication-ready PDFs.
+  - Includes clean headers, document metadata, page numbers, and optional AI Detection Comparison scorecards.
+  - One-click **Open PDF** in your default PDF reader.
 
 ---
 

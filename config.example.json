@@ -20,6 +20,9 @@
     "interview_profile_context": "Experienced engineer with strong problem-solving skills, system architecture expertise, and practical hands-on delivery experience.",
     "interview_style": "Direct Spoken Response (Only the Answer)",
     "interview_auto_answer": true,
+    "humanizer_tone": "Standard / Natural",
+    "humanizer_intensity": "Deep (Maximum Human Bypass)",
+    "humanizer_title": "Humanized Document",
     "hotkey_record": "ctrl+alt+r",
     "hotkey_inject": "ctrl+alt+v",
     "hotkey_clear": "ctrl+alt+c"

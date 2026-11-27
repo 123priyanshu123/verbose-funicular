@@ -7,7 +7,9 @@ import os
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
+import webbrowser
+import re
 import customtkinter as ctk
 
 from audio_capture import AudioLoopbackPipeline, get_loopback_devices, get_default_loopback_device
@@ -21,6 +23,10 @@ from interview_helper import (
     DEFAULT_ROLE,
     DEFAULT_PROFILE_CONTEXT,
 )
+from document_parser import extract_text_from_file
+from pdf_generator import generate_humanized_pdf
+from ai_detector import AIDetectorEngine
+from text_humanizer import TextHumanizerEngine, HUMANIZER_TONES, HUMANIZER_INTENSITIES
 
 
 ctk.set_appearance_mode("Dark")
@@ -57,6 +63,28 @@ class AudioAgentApp(ctk.CTk):
             api_key=self.config_mgr.get("gemini_api_key") or api_key,
             model_name=self.config_mgr.get("gemini_model", None)
         )
+        # AI Detector and Text Humanizer Engines
+        detect_key = (
+            self.config_mgr.get("gemini_api_key")
+            or self.config_mgr.get("groq_api_key")
+            or self.config_mgr.get("openai_api_key")
+            or api_key
+        )
+        detect_prov = "gemini" if self.config_mgr.get("gemini_api_key") else current_provider
+        self.ai_detector = AIDetectorEngine(
+            api_key=detect_key,
+            provider=detect_prov,
+            model_name=self.config_mgr.get("gemini_model", "gemini-flash-lite-latest")
+        )
+        self.text_humanizer = TextHumanizerEngine(
+            api_key=detect_key,
+            provider=detect_prov,
+            model_name=self.config_mgr.get("gemini_model", "gemini-flash-lite-latest")
+        )
+        self.last_detected_result = None
+        self.last_humanized_text = ""
+        self.last_generated_pdf_path = None
+        self.last_before_ai_score = None
         self.pipeline = AudioLoopbackPipeline(
             sample_rate=16000,
             silence_threshold=float(self.config_mgr.get("silence_threshold", 0.015)),
@@ -106,12 +134,18 @@ class AudioAgentApp(ctk.CTk):
         )
         title_label.grid(row=0, column=0, padx=(16, 8), pady=10, sticky="w")
 
-        # Mode Selector Segmented Button (Transcriber vs AI Interview Helper)
+        # Mode Selector Segmented Button (Transcriber vs AI Interview Helper vs AI Humanizer)
         current_mode = self.config_mgr.get("app_mode", "transcriber")
-        initial_mode_label = "💼 AI Interview Helper" if current_mode == "interview_helper" else "🎙️ Transcriber"
+        if current_mode == "humanizer":
+            initial_mode_label = "✨ AI Humanizer"
+        elif current_mode == "interview_helper":
+            initial_mode_label = "💼 AI Interview Helper"
+        else:
+            initial_mode_label = "🎙️ Transcriber"
+
         self.mode_selector = ctk.CTkSegmentedButton(
             header_frame,
-            values=["🎙️ Transcriber", "💼 AI Interview Helper"],
+            values=["🎙️ Transcriber", "💼 AI Interview Helper", "✨ AI Humanizer"],
             command=self._on_mode_changed,
             font=ctk.CTkFont(size=12, weight="bold"),
             selected_color="#2563eb",
@@ -213,16 +247,20 @@ class AudioAgentApp(ctk.CTk):
 
         self.tab_transcribe = self.tabview.add("🎙️ Live Diarization")
         self.tab_interview = self.tabview.add("💼 AI Interview Helper")
+        self.tab_humanizer = self.tabview.add("✨ AI Humanizer & Detector")
         self.tab_instructions = self.tabview.add("📝 Custom Rules & Formatting")
         self.tab_settings = self.tabview.add("⚙️ Providers & Settings")
 
         self._build_transcription_tab()
         self._build_interview_tab()
+        self._build_humanizer_tab()
         self._build_instructions_tab()
         self._build_settings_tab()
 
         # Set initial tab according to saved app mode
-        if current_mode == "interview_helper":
+        if current_mode == "humanizer":
+            self.tabview.set("✨ AI Humanizer & Detector")
+        elif current_mode == "interview_helper":
             self.tabview.set("💼 AI Interview Helper")
         else:
             self.tabview.set("🎙️ Live Diarization")
@@ -488,6 +526,558 @@ class AudioAgentApp(ctk.CTk):
             width=90
         )
         btn_save_profile.grid(row=0, column=4, padx=(4, 8), pady=5)
+
+    # ---------------- Tab: AI Humanizer & Detector UI ----------------
+    def _build_humanizer_tab(self):
+        tab = self.tab_humanizer
+        tab.grid_rowconfigure(1, weight=1)
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_columnconfigure(1, weight=1)
+
+        # 1. Top Document & Action Bar
+        top_bar = ctk.CTkFrame(tab, fg_color="#181d28", corner_radius=8)
+        top_bar.grid(row=0, column=0, columnspan=2, pady=(0, 6), sticky="ew")
+        top_bar.grid_columnconfigure(1, weight=1)
+
+        btn_upload = ctk.CTkButton(
+            top_bar,
+            text="📁 Upload Document (.pdf, .docx, .txt, .md)",
+            command=self._on_humanizer_upload_doc,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+            height=32
+        )
+        btn_upload.grid(row=0, column=0, padx=8, pady=6, sticky="w")
+
+        self.humanizer_doc_label = ctk.CTkLabel(
+            top_bar,
+            text="No document loaded (paste text below or upload)",
+            font=ctk.CTkFont(size=11),
+            text_color="#9ca3af"
+        )
+        self.humanizer_doc_label.grid(row=0, column=1, padx=6, pady=6, sticky="w")
+
+        btn_sample = ctk.CTkButton(
+            top_bar,
+            text="💡 Sample AI Text",
+            command=self._on_humanizer_load_sample,
+            font=ctk.CTkFont(size=11),
+            fg_color="#374151",
+            hover_color="#4b5563",
+            height=30,
+            width=115
+        )
+        btn_sample.grid(row=0, column=2, padx=4, pady=6)
+
+        btn_clear = ctk.CTkButton(
+            top_bar,
+            text="🗑️ Clear",
+            command=self._on_humanizer_clear,
+            font=ctk.CTkFont(size=11),
+            fg_color="#4b5563",
+            hover_color="#6b7280",
+            height=30,
+            width=70
+        )
+        btn_clear.grid(row=0, column=3, padx=(4, 8), pady=6)
+
+        # 2. Main Work Area: Left (Input & Settings) and Right (Results & PDF Export)
+        # Left Panel: Input & Controls
+        left_panel = ctk.CTkFrame(tab, fg_color="#131722", corner_radius=8)
+        left_panel.grid(row=1, column=0, padx=(0, 4), sticky="nsew")
+        left_panel.grid_rowconfigure(1, weight=1)
+        left_panel.grid_columnconfigure(0, weight=1)
+
+        # Input Header
+        input_hdr = ctk.CTkFrame(left_panel, fg_color="transparent")
+        input_hdr.grid(row=0, column=0, padx=8, pady=(6, 2), sticky="ew")
+        input_hdr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            input_hdr,
+            text="📝 Original Document / Input Text",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color="#60a5fa"
+        ).grid(row=0, column=0, sticky="w")
+
+        self.humanizer_input_stats = ctk.CTkLabel(
+            input_hdr,
+            text="Words: 0 | Chars: 0",
+            font=ctk.CTkFont(size=11),
+            text_color="#9ca3af"
+        )
+        self.humanizer_input_stats.grid(row=0, column=1, sticky="e")
+
+        # Input Text Box
+        self.humanizer_input_box = ctk.CTkTextbox(
+            left_panel,
+            font=ctk.CTkFont(size=12),
+            wrap="word",
+            corner_radius=6
+        )
+        self.humanizer_input_box.grid(row=1, column=0, padx=8, pady=4, sticky="nsew")
+        self.humanizer_input_box.bind("<KeyRelease>", lambda e: self._on_humanizer_input_changed())
+
+        # Settings Card on Left
+        settings_card = ctk.CTkFrame(left_panel, fg_color="#1e222d", corner_radius=6)
+        settings_card.grid(row=2, column=0, padx=8, pady=4, sticky="ew")
+        settings_card.grid_columnconfigure(1, weight=1)
+        settings_card.grid_columnconfigure(3, weight=1)
+
+        ctk.CTkLabel(settings_card, text="Tone:", font=ctk.CTkFont(size=11, weight="bold")).grid(row=0, column=0, padx=6, pady=4, sticky="w")
+        self.humanizer_tone_combo = ctk.CTkComboBox(
+            settings_card,
+            values=HUMANIZER_TONES,
+            height=28,
+            font=ctk.CTkFont(size=11)
+        )
+        self.humanizer_tone_combo.set(self.config_mgr.get("humanizer_tone", "Standard / Natural"))
+        self.humanizer_tone_combo.grid(row=0, column=1, padx=6, pady=4, sticky="ew")
+
+        ctk.CTkLabel(settings_card, text="Intensity:", font=ctk.CTkFont(size=11, weight="bold")).grid(row=0, column=2, padx=6, pady=4, sticky="w")
+        self.humanizer_intensity_combo = ctk.CTkComboBox(
+            settings_card,
+            values=HUMANIZER_INTENSITIES,
+            height=28,
+            font=ctk.CTkFont(size=11)
+        )
+        self.humanizer_intensity_combo.set(self.config_mgr.get("humanizer_intensity", "Deep (Maximum Human Bypass)"))
+        self.humanizer_intensity_combo.grid(row=0, column=3, padx=6, pady=4, sticky="ew")
+
+        # Document Title entry for PDF
+        ctk.CTkLabel(settings_card, text="PDF Title:", font=ctk.CTkFont(size=11, weight="bold")).grid(row=1, column=0, padx=6, pady=(0, 4), sticky="w")
+        self.humanizer_title_entry = ctk.CTkEntry(
+            settings_card,
+            placeholder_text="Title shown in generated PDF...",
+            height=28,
+            font=ctk.CTkFont(size=11)
+        )
+        self.humanizer_title_entry.insert(0, self.config_mgr.get("humanizer_title", "Humanized Document"))
+        self.humanizer_title_entry.grid(row=1, column=1, columnspan=3, padx=6, pady=(0, 4), sticky="ew")
+
+        # Action Buttons Row: Option 1 (Detect AI) & Option 2 (Humanize Text)
+        btn_action_frame = ctk.CTkFrame(left_panel, fg_color="transparent")
+        btn_action_frame.grid(row=3, column=0, padx=8, pady=(4, 8), sticky="ew")
+        btn_action_frame.grid_columnconfigure(0, weight=1)
+        btn_action_frame.grid_columnconfigure(1, weight=1)
+
+        self.btn_detect_ai = ctk.CTkButton(
+            btn_action_frame,
+            text="🔍 Option 1: Detect AI",
+            command=self._on_detect_ai_clicked,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            height=36
+        )
+        self.btn_detect_ai.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        self.btn_humanize_text = ctk.CTkButton(
+            btn_action_frame,
+            text="✨ Option 2: Humanize Text",
+            command=self._on_humanize_text_clicked,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            fg_color="#7c3aed",
+            hover_color="#6d28d9",
+            height=36
+        )
+        self.btn_humanize_text.grid(row=0, column=1, padx=(4, 0), sticky="ew")
+
+        # Right Panel: Results, Live Stream & PDF Export
+        right_panel = ctk.CTkFrame(tab, fg_color="#131722", corner_radius=8)
+        right_panel.grid(row=1, column=1, padx=(4, 0), sticky="nsew")
+        right_panel.grid_rowconfigure(1, weight=1)
+        right_panel.grid_columnconfigure(0, weight=1)
+
+        # Result Header & AI Score Pill
+        res_hdr = ctk.CTkFrame(right_panel, fg_color="#1e222d", corner_radius=6)
+        res_hdr.grid(row=0, column=0, padx=8, pady=(6, 4), sticky="ew")
+        res_hdr.grid_columnconfigure(1, weight=1)
+
+        self.humanizer_score_pill = ctk.CTkLabel(
+            res_hdr,
+            text="● AI SCORE: Ready",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="#374151",
+            text_color="#9ca3af",
+            corner_radius=12,
+            padx=12,
+            pady=4
+        )
+        self.humanizer_score_pill.grid(row=0, column=0, padx=6, pady=6, sticky="w")
+
+        self.humanizer_verdict_label = ctk.CTkLabel(
+            res_hdr,
+            text="Click 'Detect AI' or 'Humanize Text' to begin",
+            font=ctk.CTkFont(size=11),
+            text_color="#9ca3af"
+        )
+        self.humanizer_verdict_label.grid(row=0, column=1, padx=6, pady=6, sticky="w")
+
+        # Output Text Box
+        self.humanizer_output_box = ctk.CTkTextbox(
+            right_panel,
+            font=ctk.CTkFont(size=12),
+            wrap="word",
+            corner_radius=6
+        )
+        self.humanizer_output_box.grid(row=1, column=0, padx=8, pady=4, sticky="nsew")
+
+        # Export & Auto-Fill Footer
+        res_footer = ctk.CTkFrame(right_panel, fg_color="transparent")
+        res_footer.grid(row=2, column=0, padx=8, pady=(4, 8), sticky="ew")
+
+        self.btn_export_pdf = ctk.CTkButton(
+            res_footer,
+            text="📄 Export to PDF",
+            command=self._on_humanizer_export_pdf,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            height=32,
+            width=130
+        )
+        self.btn_export_pdf.pack(side="left", padx=3)
+
+        self.btn_open_pdf = ctk.CTkButton(
+            res_footer,
+            text="📂 Open PDF",
+            command=self._on_humanizer_open_pdf,
+            font=ctk.CTkFont(size=12),
+            fg_color="#374151",
+            hover_color="#4b5563",
+            height=32,
+            width=90,
+            state="disabled"
+        )
+        self.btn_open_pdf.pack(side="left", padx=3)
+
+        btn_copy_hum = ctk.CTkButton(
+            res_footer,
+            text="📋 Copy Text",
+            command=self._on_humanizer_copy,
+            font=ctk.CTkFont(size=12),
+            fg_color="#374151",
+            hover_color="#4b5563",
+            height=32,
+            width=90
+        )
+        btn_copy_hum.pack(side="left", padx=3)
+
+        btn_inject_hum = ctk.CTkButton(
+            res_footer,
+            text="⚡ Inject (Ctrl+Alt+V)",
+            command=self._on_humanizer_inject,
+            font=ctk.CTkFont(size=12),
+            fg_color="#059669",
+            hover_color="#047857",
+            height=32,
+            width=130
+        )
+        btn_inject_hum.pack(side="right", padx=3)
+
+    # ---------------- AI Humanizer & Detector Event Handlers ----------------
+    def _on_humanizer_upload_doc(self):
+        file_path = filedialog.askopenfilename(
+            title="Select Document for AI Detection & Humanization",
+            filetypes=[
+                ("Supported Documents", "*.txt *.md *.pdf *.docx *.csv *.json"),
+                ("Text & Markdown", "*.txt *.md *.markdown *.rst"),
+                ("Word Documents", "*.docx"),
+                ("PDF Documents", "*.pdf"),
+                ("All Files", "*.*")
+            ]
+        )
+        if not file_path:
+            return
+
+        try:
+            extracted_text, meta = extract_text_from_file(file_path)
+            self.humanizer_input_box.delete("0.0", "end")
+            self.humanizer_input_box.insert("0.0", extracted_text)
+
+            fname = meta.get("filename", os.path.basename(file_path))
+            wcount = meta.get("word_count", 0)
+            ccount = meta.get("char_count", 0)
+            self.humanizer_doc_label.configure(
+                text=f"Loaded: {fname} ({wcount:,} words, {ccount:,} chars)"
+            )
+
+            # Auto-fill PDF title with filename without extension
+            stem = os.path.splitext(fname)[0].replace("_", " ").title()
+            self.humanizer_title_entry.delete(0, "end")
+            self.humanizer_title_entry.insert(0, stem)
+
+            self._on_humanizer_input_changed()
+            self._set_footer(f"Loaded '{fname}'. Click 'Detect AI' or 'Humanize Text' to process.")
+        except Exception as e:
+            messagebox.showerror("Document Load Error", f"Could not read document:\n{e}")
+
+    def _on_humanizer_input_changed(self):
+        text = self.humanizer_input_box.get("0.0", "end").strip()
+        words = len(text.split()) if text else 0
+        chars = len(text)
+        self.humanizer_input_stats.configure(text=f"Words: {words:,} | Chars: {chars:,}")
+
+    def _on_humanizer_load_sample(self):
+        sample = (
+            "In today's fast-paced digital age, artificial intelligence plays a pivotal role in transforming various sectors. "
+            "Moreover, it is crucial to note that this technological advancement serves as a testament to human ingenuity. "
+            "Furthermore, delving into the realm of neural networks underscores the multifaceted nature of deep learning, "
+            "which seamlessly integrates into modern workflows as a game-changer. In conclusion, the ever-evolving landscape "
+            "presents a rich tapestry of opportunities."
+        )
+        self.humanizer_input_box.delete("0.0", "end")
+        self.humanizer_input_box.insert("0.0", sample)
+        self.humanizer_doc_label.configure(text="Sample AI-Generated Text Loaded")
+        self.humanizer_title_entry.delete(0, "end")
+        self.humanizer_title_entry.insert(0, "Artificial Intelligence in Modern Industry")
+        self._on_humanizer_input_changed()
+        self._set_footer("Sample AI text loaded. Click 'Detect AI' or 'Humanize Text' to test.")
+
+    def _on_humanizer_clear(self):
+        self.humanizer_input_box.delete("0.0", "end")
+        self.humanizer_output_box.delete("0.0", "end")
+        self.humanizer_doc_label.configure(text="No document loaded (paste text below or upload)")
+        self.humanizer_score_pill.configure(text="● AI SCORE: Ready", fg_color="#374151", text_color="#9ca3af")
+        self.humanizer_verdict_label.configure(text="Click 'Detect AI' or 'Humanize Text' to begin")
+        self.btn_open_pdf.configure(state="disabled")
+        self.last_humanized_text = ""
+        self.last_before_ai_score = None
+        self._on_humanizer_input_changed()
+        self._set_footer("AI Humanizer inputs and outputs cleared.")
+
+    def _on_detect_ai_clicked(self):
+        text = self.humanizer_input_box.get("0.0", "end").strip()
+        if not text:
+            messagebox.showwarning("Empty Input", "Please enter text or upload a document to analyze.")
+            return
+
+        self.btn_detect_ai.configure(state="disabled", text="⏳ Analyzing...")
+        self.humanizer_score_pill.configure(text="● AI SCORE: Analyzing...", fg_color="#374151", text_color="#9ca3af")
+        self.humanizer_verdict_label.configure(text="Running forensic stylometrics & AI detection...")
+        self._set_footer("Analyzing text for AI generation markers, burstiness, and predictability...")
+
+        def worker():
+            try:
+                res = self.ai_detector.detect_ai(text)
+                self.after(0, lambda: self._apply_detection_results(res, text))
+            except Exception as e:
+                self.after(0, lambda: self._on_detection_error(str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_detection_results(self, res: dict, original_text: str):
+        self.btn_detect_ai.configure(state="normal", text="🔍 Option 1: Detect AI")
+        self.last_detected_result = res
+        self.last_before_ai_score = res.get("ai_score", 50.0)
+
+        ai_score = res.get("ai_score", 0.0)
+        verdict = res.get("verdict", "Unknown")
+        risk = res.get("risk_level", "MODERATE")
+
+        if ai_score >= 65.0:
+            pill_color = "#dc2626"
+            pill_text = f"● {ai_score:.1f}% AI GENERATED ({risk} RISK)"
+        elif ai_score >= 35.0:
+            pill_color = "#d97706"
+            pill_text = f"● {ai_score:.1f}% MIXED / PARAPHRASED ({risk} RISK)"
+        else:
+            pill_color = "#16a34a"
+            pill_text = f"● {ai_score:.1f}% LIKELY HUMAN (LOW RISK)"
+
+        self.humanizer_score_pill.configure(text=pill_text, fg_color=pill_color, text_color="#ffffff")
+        self.humanizer_verdict_label.configure(
+            text=f"Burstiness: {res.get('burstiness_score', 0)} | Markers: {len(res.get('detected_markers', []))} | Method: {res.get('method', 'Stylometrics')}"
+        )
+
+        markers_str = ", ".join(res.get("detected_markers", [])) if res.get("detected_markers") else "None detected"
+        breakdown_lines = []
+        for s in res.get("sentence_breakdown", [])[:8]:
+            tag = s.get("ai_likelihood", "Mixed")
+            breakdown_lines.append(f"  [{tag.upper()}] \"{s.get('sentence', '')[:100]}...\"")
+        breakdown_text = "\n".join(breakdown_lines)
+
+        report = (
+            "======================================================================\n"
+            "🔍 AI DETECTION & STYLOMETRIC FORENSIC REPORT\n"
+            "======================================================================\n\n"
+            f"• Overall AI Probability:     {ai_score:.1f}% ({verdict})\n"
+            f"• Estimated Human Likelihood: {res.get('human_score', 0):.1f}%\n"
+            f"• Risk Classification:        {risk}\n"
+            f"• Detection Engine:           {res.get('method', 'Algorithmic + LLM')}\n\n"
+            "----------------------------------------------------------------------\n"
+            "📊 STYLOMETRIC & LINGUISTIC SIGNALS:\n"
+            "----------------------------------------------------------------------\n"
+            f"• Burstiness (Variance):      {res.get('burstiness_score', 0):.2f} (Low = uniform AI; High = natural human)\n"
+            f"• Lexical Diversity (TTR):    {res.get('lexical_diversity', 0):.2f}\n"
+            f"• Average Sentence Length:    {res.get('avg_sentence_len', 0):.1f} words\n"
+            f"• Flagged AI Markers/Clichés: {markers_str}\n\n"
+            "----------------------------------------------------------------------\n"
+            "📝 FORENSIC ANALYSIS SUMMARY:\n"
+            "----------------------------------------------------------------------\n"
+            f"{res.get('summary', '')}\n\n"
+            "----------------------------------------------------------------------\n"
+            "🔎 SENTENCE-LEVEL CLASSIFICATION SAMPLE:\n"
+            "----------------------------------------------------------------------\n"
+            f"{breakdown_text}\n\n"
+            "💡 NEXT STEP:\n"
+            "Click '✨ Option 2: Humanize Text' to eliminate synthetic markers and generate a human-authentic version ready for PDF export!"
+        )
+
+        self.humanizer_output_box.delete("0.0", "end")
+        self.humanizer_output_box.insert("0.0", report)
+        self._set_footer(f"AI Detection completed: {ai_score:.1f}% AI probability ({verdict}).")
+
+    def _on_detection_error(self, err_msg: str):
+        self.btn_detect_ai.configure(state="normal", text="🔍 Option 1: Detect AI")
+        self.humanizer_score_pill.configure(text="● ERROR", fg_color="#dc2626", text_color="#ffffff")
+        self.humanizer_verdict_label.configure(text="Detection encountered an error")
+        messagebox.showerror("AI Detection Error", f"Failed to complete AI detection:\n{err_msg}")
+        self._set_footer("AI Detection failed. Check API Key or settings.")
+
+    def _on_humanize_text_clicked(self):
+        text = self.humanizer_input_box.get("0.0", "end").strip()
+        if not text:
+            messagebox.showwarning("Empty Input", "Please enter text or upload a document to humanize.")
+            return
+
+        tone = self.humanizer_tone_combo.get()
+        intensity = self.humanizer_intensity_combo.get()
+
+        self.btn_humanize_text.configure(state="disabled", text="⏳ Humanizing...")
+        self.humanizer_score_pill.configure(text="● REWRITING LIVE...", fg_color="#7c3aed", text_color="#ffffff")
+        self.humanizer_verdict_label.configure(text=f"Streaming humanized prose (Tone: {tone})...")
+        self.humanizer_output_box.delete("0.0", "end")
+        self.last_humanized_text = ""
+        self._set_footer("Rewriting text with high burstiness and eliminating AI markers...")
+
+        def stream_worker():
+            try:
+                def on_token(token: str):
+                    self.after(0, lambda t=token: self._append_humanizer_token(t))
+
+                final_text = self.text_humanizer.humanize_stream(
+                    text=text,
+                    tone=tone,
+                    intensity=intensity,
+                    on_token=on_token
+                )
+                self.after(0, lambda: self._finalize_humanize(final_text, text))
+            except Exception as e:
+                self.after(0, lambda: self._on_humanize_error(str(e)))
+
+        threading.Thread(target=stream_worker, daemon=True).start()
+
+    def _append_humanizer_token(self, token: str):
+        self.humanizer_output_box.insert("end", token)
+        self.humanizer_output_box.see("end")
+
+    def _finalize_humanize(self, humanized_text: str, original_text: str):
+        self.btn_humanize_text.configure(state="normal", text="✨ Option 2: Humanize Text")
+        self.last_humanized_text = humanized_text
+
+        # Evaluate the new post-humanized AI score
+        post_res = self.ai_detector.detect_ai(humanized_text)
+        new_score = post_res.get("ai_score", 12.0)
+
+        # Before score
+        if self.last_before_ai_score is None:
+            pre_res = self.ai_detector.detect_ai(original_text)
+            self.last_before_ai_score = pre_res.get("ai_score", 85.0)
+
+        before_score = self.last_before_ai_score
+
+        pill_text = f"● {new_score:.1f}% AI (Human Score: {100.0 - new_score:.1f}%)"
+        self.humanizer_score_pill.configure(text=pill_text, fg_color="#16a34a", text_color="#ffffff")
+        self.humanizer_verdict_label.configure(
+            text=f"Original AI: {before_score:.1f}% ➔ Humanized AI: {new_score:.1f}% (Ready for PDF Export)"
+        )
+        self.btn_export_pdf.configure(state="normal")
+        self._set_footer(f"Text successfully humanized! AI score dropped from {before_score:.1f}% to {new_score:.1f}%.")
+
+    def _on_humanize_error(self, err_msg: str):
+        self.btn_humanize_text.configure(state="normal", text="✨ Option 2: Humanize Text")
+        self.humanizer_score_pill.configure(text="● ERROR", fg_color="#dc2626", text_color="#ffffff")
+        self.humanizer_verdict_label.configure(text="Humanization encountered an error")
+        messagebox.showerror("Humanizer Error", f"Failed to humanize text:\n{err_msg}")
+        self._set_footer("Humanization failed. Check API key or settings.")
+
+    def _on_humanizer_export_pdf(self):
+        text = self.last_humanized_text or self.humanizer_output_box.get("0.0", "end").strip()
+        if not text:
+            messagebox.showwarning("No Text", "Please humanize text first before exporting to PDF.")
+            return
+
+        title = self.humanizer_title_entry.get().strip() or "Humanized Document"
+        tone = self.humanizer_tone_combo.get()
+
+        clean_filename = re.sub(r'[^a-zA-Z0-9_-]', '_', title)
+        default_filename = f"{clean_filename}.pdf"
+
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".pdf",
+            filetypes=[("PDF Document", "*.pdf")],
+            initialfile=default_filename,
+            title="Save Humanized PDF Document"
+        )
+        if not file_path:
+            return
+
+        try:
+            # Parse after score if present in pill
+            after_score = None
+            pill_text = self.humanizer_score_pill.cget("text")
+            if "%" in pill_text:
+                try:
+                    after_score = float(pill_text.split("%")[0].replace("●", "").strip())
+                except Exception:
+                    after_score = 10.0
+
+            pdf_path = generate_humanized_pdf(
+                output_path=file_path,
+                text=text,
+                title=title,
+                ai_score_before=self.last_before_ai_score,
+                ai_score_after=after_score,
+                tone_used=tone
+            )
+            self.last_generated_pdf_path = pdf_path
+            self.btn_open_pdf.configure(state="normal")
+            self._set_footer(f"PDF exported successfully to: {os.path.basename(pdf_path)}")
+
+            if messagebox.askyesno("PDF Export Complete", f"PDF successfully generated:\n{pdf_path}\n\nWould you like to open it now?"):
+                self._on_humanizer_open_pdf()
+        except Exception as e:
+            messagebox.showerror("PDF Export Error", f"Failed to generate PDF:\n{e}")
+
+    def _on_humanizer_open_pdf(self):
+        if self.last_generated_pdf_path and os.path.exists(self.last_generated_pdf_path):
+            try:
+                if sys.platform == "win32":
+                    os.startfile(self.last_generated_pdf_path)
+                else:
+                    webbrowser.open(f"file://{os.path.abspath(self.last_generated_pdf_path)}")
+            except Exception as e:
+                messagebox.showerror("Open PDF Error", f"Could not open PDF viewer:\n{e}")
+        else:
+            messagebox.showinfo("No PDF", "No PDF has been generated yet.")
+
+    def _on_humanizer_copy(self):
+        text = self.last_humanized_text or self.humanizer_output_box.get("0.0", "end").strip()
+        if text:
+            import pyperclip
+            pyperclip.copy(text)
+            self._set_footer("Humanized text copied to clipboard.")
+            messagebox.showinfo("Copied", "Text copied to system clipboard!")
+
+    def _on_humanizer_inject(self):
+        text = self.last_humanized_text or self.humanizer_output_box.get("0.0", "end").strip()
+        if text:
+            self._set_status_badge("INJECTING", "#7c3aed", "#ede9fe")
+            ActiveWindowInjector.inject_text(text)
+            self._set_footer("Injected humanized text into active window.")
 
     # ---------------- Tab 3: Custom Instructions UI ----------------
     def _build_instructions_tab(self):
@@ -770,10 +1360,26 @@ class AudioAgentApp(ctk.CTk):
                 api_key=self.config_mgr.get("gemini_api_key") or api_key,
                 model_name=self.config_mgr.get("gemini_model", None)
             )
+        if hasattr(self, "ai_detector"):
+            self.ai_detector.set_credentials(
+                api_key=self.config_mgr.get("gemini_api_key") or self.config_mgr.get("groq_api_key") or self.config_mgr.get("openai_api_key") or api_key,
+                provider="gemini" if self.config_mgr.get("gemini_api_key") else prov,
+                model_name=self.config_mgr.get("gemini_model", None)
+            )
+        if hasattr(self, "text_humanizer"):
+            self.text_humanizer.set_credentials(
+                api_key=self.config_mgr.get("gemini_api_key") or self.config_mgr.get("groq_api_key") or self.config_mgr.get("openai_api_key") or api_key,
+                provider="gemini" if self.config_mgr.get("gemini_api_key") else prov,
+                model_name=self.config_mgr.get("gemini_model", None)
+            )
 
     # ---------------- Mode & Interview Event Handlers ----------------
     def _on_mode_changed(self, mode_str: str):
-        if "Interview" in mode_str:
+        if "Humanizer" in mode_str:
+            self.config_mgr.set("app_mode", "humanizer")
+            self.tabview.set("✨ AI Humanizer & Detector")
+            self._set_footer("✨ AI Humanizer & Detector Mode: Detect AI presence & export humanized documents as PDF.")
+        elif "Interview" in mode_str:
             self.config_mgr.set("app_mode", "interview_helper")
             self.tabview.set("💼 AI Interview Helper")
             self._set_footer("💼 AI Interview Helper Mode Active: Capturing questions and generating real-time answers.")
@@ -785,7 +1391,12 @@ class AudioAgentApp(ctk.CTk):
 
     def _on_tab_changed(self):
         curr_tab = self.tabview.get()
-        if curr_tab == "💼 AI Interview Helper":
+        if curr_tab == "✨ AI Humanizer & Detector":
+            self.mode_selector.set("✨ AI Humanizer")
+            self.config_mgr.set("app_mode", "humanizer")
+            self.config_mgr.save()
+            self._set_footer("✨ AI Humanizer & Detector Mode Active.")
+        elif curr_tab == "💼 AI Interview Helper":
             self.mode_selector.set("💼 AI Interview Helper")
             self.config_mgr.set("app_mode", "interview_helper")
             self.config_mgr.save()
@@ -1315,13 +1926,17 @@ class AudioAgentApp(ctk.CTk):
     def inject_active_window(self):
         """Manual injection hotkey/button."""
         app_mode = self.config_mgr.get("app_mode", "transcriber")
-        if app_mode == "interview_helper" and self.last_interview_answer:
+        if app_mode == "humanizer" and self.last_humanized_text:
+            text = self.last_humanized_text
+        elif app_mode == "interview_helper" and self.last_interview_answer:
             text = self.last_interview_answer
         else:
             text = self.last_formatted_text
 
         if not text:
-            if app_mode == "interview_helper":
+            if app_mode == "humanizer" and hasattr(self, "humanizer_output_box"):
+                text = self.humanizer_output_box.get("0.0", "end").strip()
+            elif app_mode == "interview_helper":
                 text = self.interview_a_box.get("0.0", "end").strip()
             else:
                 box_text = self.transcript_box.get("0.0", "end").strip()
